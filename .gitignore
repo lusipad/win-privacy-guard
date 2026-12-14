@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.log
+privacy-audit-*.md
+report.md
+dist/
+build/
+*.spec
+.venv/
+.vscode/
