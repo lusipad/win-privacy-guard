@@ -11,8 +11,10 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_SHOWNORMAL, WM_SETTINGCHANGE,
+};
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE};
 use winreg::RegKey;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -23,6 +25,12 @@ pub const ACCOUNT_KEYS: &[&str] = &[
     "oauth:tokenCache",
     "oauth:tokenCacheV2",
     "lastKnownAccountUuid",
+];
+
+pub const CLAUDE_TELEMETRY_ENV_VARS: &[(&str, &str)] = &[
+    ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+    ("DISABLE_TELEMETRY", "1"),
+    ("DISABLE_ERROR_REPORTING", "1"),
 ];
 
 const VIRTUAL_ADAPTER_HINTS: &[&str] = &[
@@ -49,6 +57,41 @@ const BROWSER_POLICIES: &[(&str, &str)] = &[
     ("Edge", r"SOFTWARE\Policies\Microsoft\Edge"),
 ];
 
+const DATACENTER_KEYWORDS: &[&str] = &[
+    "cloud",
+    "hosting",
+    "datacenter",
+    "data center",
+    "server",
+    "vps",
+    "dmit",
+    "vultr",
+    "digitalocean",
+    "amazon",
+    "aws",
+    "google llc",
+    "microsoft",
+    "oracle",
+    "linode",
+    "akamai",
+    "hetzner",
+    "ovh",
+    "alibaba",
+    "tencent",
+    "choopa",
+    "m247",
+    "datacamp",
+    "zenlayer",
+    "racknerd",
+    "bandwagon",
+    "it7",
+    "cloudflare",
+    "gcore",
+    "scaleway",
+    "contabo",
+    "leaseweb",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckResult {
     pub id: String,
@@ -66,6 +109,31 @@ pub struct FixOutcome {
     pub id: String,
     pub ok: bool,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OnlineCheckReport {
+    pub checked_at: String,
+    pub exit_ip: Option<String>,
+    pub exit_ip_type: Option<String>,
+    pub ipv4_exit: Option<String>,
+    pub local_ipv6_egress: Option<String>,
+    pub country: Option<String>,
+    pub country_code: Option<String>,
+    pub region: Option<String>,
+    pub city: Option<String>,
+    pub asn: Option<String>,
+    pub org: Option<String>,
+    pub isp: Option<String>,
+    pub datacenter_hint: bool,
+    pub exit_timezone: Option<String>,
+    pub exit_utc_offset: Option<String>,
+    pub exit_offset_secs: Option<i32>,
+    pub local_timezone: String,
+    pub local_utc_offset: String,
+    pub local_offset_secs: i32,
+    pub timezone_match: Option<bool>,
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,6 +235,22 @@ pub fn relaunch_as_admin() -> Result<(), String> {
     Ok(())
 }
 
+fn broadcast_env_change() {
+    let env_str = to_wide_null(OsStr::new("Environment"));
+    let mut result: usize = 0;
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            env_str.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            2000,
+            &mut result,
+        );
+    }
+}
+
 pub fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {e}"))?;
     Command::new("explorer")
@@ -196,33 +280,48 @@ pub fn run_powershell(script: &str) -> (i32, String, String) {
     }
 }
 
-fn read_hklm_u32(subkey: &str, name: &str) -> Option<u32> {
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let key = hklm.open_subkey_with_flags(subkey, KEY_READ).ok()?;
+fn run_curl(args: &[&str]) -> (i32, String, String) {
+    match Command::new("curl.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(out) => (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ),
+        Err(e) => (-1, String::new(), e.to_string()),
+    }
+}
+
+fn read_reg_u32(root: winreg::HKEY, subkey: &str, name: &str) -> Option<u32> {
+    let hive = RegKey::predef(root);
+    let key = hive.open_subkey_with_flags(subkey, KEY_READ).ok()?;
     key.get_value::<u32, _>(name).ok()
 }
 
-fn read_hklm_string(subkey: &str, name: &str) -> Option<String> {
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let key = hklm.open_subkey_with_flags(subkey, KEY_READ).ok()?;
+fn read_reg_string(root: winreg::HKEY, subkey: &str, name: &str) -> Option<String> {
+    let hive = RegKey::predef(root);
+    let key = hive.open_subkey_with_flags(subkey, KEY_READ).ok()?;
     key.get_value::<String, _>(name).ok()
 }
 
-fn write_hklm_u32(subkey: &str, name: &str, val: u32) -> io::Result<()> {
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let (key, _) = hklm.create_subkey(subkey)?;
+fn write_reg_u32(root: winreg::HKEY, subkey: &str, name: &str, val: u32) -> io::Result<()> {
+    let hive = RegKey::predef(root);
+    let (key, _) = hive.create_subkey(subkey)?;
     key.set_value(name, &val)
 }
 
-fn write_hklm_string(subkey: &str, name: &str, val: &str) -> io::Result<()> {
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let (key, _) = hklm.create_subkey(subkey)?;
+fn write_reg_string(root: winreg::HKEY, subkey: &str, name: &str, val: &str) -> io::Result<()> {
+    let hive = RegKey::predef(root);
+    let (key, _) = hive.create_subkey(subkey)?;
     key.set_value(name, &val)
 }
 
-fn delete_hklm_value(subkey: &str, name: &str) {
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    if let Ok(key) = hklm.open_subkey_with_flags(subkey, KEY_SET_VALUE) {
+fn delete_reg_value(root: winreg::HKEY, subkey: &str, name: &str) {
+    let hive = RegKey::predef(root);
+    if let Ok(key) = hive.open_subkey_with_flags(subkey, KEY_SET_VALUE) {
         let _ = key.delete_value(name);
     }
 }
@@ -469,11 +568,11 @@ pub fn audit_network_and_privacy(home: &Path) -> Vec<CheckResult> {
     }
 
     // 2. SMHNR
-    let smhnr = read_hklm_u32(
+    let smhnr_ok = read_reg_u32(
+        HKEY_LOCAL_MACHINE,
         r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
         "DisableSmartNameResolution",
-    );
-    let smhnr_ok = smhnr == Some(1);
+    ) == Some(1);
     results.push(CheckResult {
         id: "dns_smhnr".into(),
         category: "DNS 防泄漏".into(),
@@ -494,11 +593,13 @@ pub fn audit_network_and_privacy(home: &Path) -> Vec<CheckResult> {
     });
 
     // 3. LLMNR & mDNS
-    let llmnr_off = read_hklm_u32(
+    let llmnr_off = read_reg_u32(
+        HKEY_LOCAL_MACHINE,
         r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
         "EnableMulticast",
     ) == Some(0);
-    let mdns_off = read_hklm_u32(
+    let mdns_off = read_reg_u32(
+        HKEY_LOCAL_MACHINE,
         r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters",
         "EnableMDNS",
     ) == Some(0);
@@ -524,9 +625,9 @@ pub fn audit_network_and_privacy(home: &Path) -> Vec<CheckResult> {
     // 4. Chrome & Edge policies
     let mut browser_issues = Vec::new();
     for (label, subkey) in BROWSER_POLICIES {
-        let webrtc = read_hklm_string(subkey, "WebRtcIPHandling");
-        let quic = read_hklm_u32(subkey, "QuicAllowed");
-        let doh = read_hklm_string(subkey, "DnsOverHttpsMode");
+        let webrtc = read_reg_string(HKEY_LOCAL_MACHINE, subkey, "WebRtcIPHandling");
+        let quic = read_reg_u32(HKEY_LOCAL_MACHINE, subkey, "QuicAllowed");
+        let doh = read_reg_string(HKEY_LOCAL_MACHINE, subkey, "DnsOverHttpsMode");
         let mut missing = Vec::new();
         if webrtc.as_deref() != Some("disable_non_proxied_udp") {
             missing.push("WebRTC");
@@ -587,7 +688,8 @@ pub fn audit_network_and_privacy(home: &Path) -> Vec<CheckResult> {
     });
 
     // 6. Delivery Optimization P2P
-    let do_val = read_hklm_u32(
+    let do_val = read_reg_u32(
+        HKEY_LOCAL_MACHINE,
         r"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization",
         "DODownloadMode",
     );
@@ -611,7 +713,95 @@ pub fn audit_network_and_privacy(home: &Path) -> Vec<CheckResult> {
         },
     });
 
-    // 7. WSL2 .wslconfig
+    // 7. Windows Location Service (Wi-Fi BSSID positioning)
+    let loc_policy_off = read_reg_u32(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors",
+        "DisableLocation",
+    ) == Some(1);
+    let loc_consent = read_reg_string(
+        HKEY_CURRENT_USER,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+        "Value",
+    );
+    let loc_user_off = loc_consent
+        .as_deref()
+        .map(|v| v.eq_ignore_ascii_case("Deny"))
+        .unwrap_or(false);
+    let loc_ok = loc_policy_off && loc_user_off;
+    results.push(CheckResult {
+        id: "win_location".into(),
+        category: "系统隐私".into(),
+        title: "Windows 位置服务（防 Wi-Fi BSSID 定位）".into(),
+        status: if loc_ok { "PASS" } else { "WARN" }.into(),
+        detail: format!(
+            "系统策略 DisableLocation={}，当前用户授权={}",
+            if loc_policy_off { "已禁用(1)" } else { "未禁用" },
+            loc_consent.as_deref().unwrap_or("默认/Allow")
+        ),
+        fixable: true,
+        requires_admin: true,
+        recommendation: if loc_ok {
+            String::new()
+        } else {
+            "设置 DisableLocation=1 并将用户位置权限设为 Deny".into()
+        },
+    });
+
+    // 8. WinINET WPAD AutoDetect
+    let wpad_val = read_reg_u32(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        "AutoDetect",
+    );
+    let wpad_off = wpad_val == Some(0);
+    results.push(CheckResult {
+        id: "wininet_wpad".into(),
+        category: "代理安全".into(),
+        title: "WinINET 自动代理检测 (WPAD)".into(),
+        status: if wpad_off { "PASS" } else { "WARN" }.into(),
+        detail: if wpad_off {
+            "已显式禁用 WPAD 自动检测 (AutoDetect=0)".into()
+        } else {
+            "未显式关闭 AutoDetect，公共 Wi-Fi 下可能触发 WPAD 局域网探测".into()
+        },
+        fixable: true,
+        requires_admin: false,
+        recommendation: if wpad_off {
+            String::new()
+        } else {
+            "设置 HKCU Internet Settings AutoDetect = 0".into()
+        },
+    });
+
+    // 9. Claude Code official telemetry env vars
+    let mut missing_env = Vec::new();
+    for (k, expected) in CLAUDE_TELEMETRY_ENV_VARS {
+        let cur = read_reg_string(HKEY_CURRENT_USER, "Environment", k);
+        if cur.as_deref() != Some(*expected) {
+            missing_env.push(*k);
+        }
+    }
+    results.push(CheckResult {
+        id: "claude_telemetry_env".into(),
+        category: "Claude 隐私".into(),
+        title: "Claude Code 官方非必要遥测开关环境变量".into(),
+        status: if missing_env.is_empty() { "PASS" } else { "WARN" }.into(),
+        detail: if missing_env.is_empty() {
+            "已配置 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC / DISABLE_TELEMETRY / DISABLE_ERROR_REPORTING = 1".into()
+        } else {
+            format!("未配置用户环境变量: {}", missing_env.join(", "))
+        },
+        fixable: true,
+        requires_admin: false,
+        recommendation: if missing_env.is_empty() {
+            String::new()
+        } else {
+            "写入上述 3 项官方支持的关闭遥测用户环境变量（新开终端生效）".into()
+        },
+    });
+
+    // 10. WSL2 .wslconfig
     let wsl = parse_wslconfig(&home.join(".wslconfig"));
     let wsl_ok = wsl.get("networkingmode").map(String::as_str) == Some("mirrored")
         && wsl.get("dnstunneling").map(String::as_str) == Some("true")
@@ -635,7 +825,7 @@ pub fn audit_network_and_privacy(home: &Path) -> Vec<CheckResult> {
         },
     });
 
-    // 8. Proxy & TUN runtime status (read-only)
+    // 11. Proxy & TUN runtime status (read-only)
     let ps_proxy = r#"
 $tun = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and ($_.Name -match 'tun|singbox|clash|wireguard|wintun' -or $_.InterfaceDescription -match 'tun|wintun|wireguard') } | Select-Object -ExpandProperty Name
 $inet = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
@@ -727,6 +917,9 @@ where
             "browser_policies",
             "netbios_tcpip",
             "delivery_opt",
+            "win_location",
+            "wininet_wpad",
+            "claude_telemetry_env",
             "wsl_config",
         ]
         .iter()
@@ -798,7 +991,8 @@ where
     }
 
     if targets.contains("dns_smhnr") && check_admin("dns_smhnr", &mut outcomes, &mut log) {
-        match write_hklm_u32(
+        match write_reg_u32(
+            HKEY_LOCAL_MACHINE,
             r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
             "DisableSmartNameResolution",
             1,
@@ -825,12 +1019,14 @@ where
 
     if targets.contains("lan_llmnr_mdns") && check_admin("lan_llmnr_mdns", &mut outcomes, &mut log)
     {
-        let r1 = write_hklm_u32(
+        let r1 = write_reg_u32(
+            HKEY_LOCAL_MACHINE,
             r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
             "EnableMulticast",
             0,
         );
-        let r2 = write_hklm_u32(
+        let r2 = write_reg_u32(
+            HKEY_LOCAL_MACHINE,
             r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters",
             "EnableMDNS",
             0,
@@ -861,14 +1057,19 @@ where
     {
         let mut errs = Vec::new();
         for (label, subkey) in BROWSER_POLICIES {
-            if let Err(e) = write_hklm_string(subkey, "WebRtcIPHandling", "disable_non_proxied_udp")
-            {
+            if let Err(e) = write_reg_string(
+                HKEY_LOCAL_MACHINE,
+                subkey,
+                "WebRtcIPHandling",
+                "disable_non_proxied_udp",
+            ) {
                 errs.push(format!("{label} WebRTC: {e}"));
             }
-            if let Err(e) = write_hklm_u32(subkey, "QuicAllowed", 0) {
+            if let Err(e) = write_reg_u32(HKEY_LOCAL_MACHINE, subkey, "QuicAllowed", 0) {
                 errs.push(format!("{label} QUIC: {e}"));
             }
-            if let Err(e) = write_hklm_string(subkey, "DnsOverHttpsMode", "off") {
+            if let Err(e) = write_reg_string(HKEY_LOCAL_MACHINE, subkey, "DnsOverHttpsMode", "off")
+            {
                 errs.push(format!("{label} DoH: {e}"));
             }
         }
@@ -932,7 +1133,8 @@ where
     }
 
     if targets.contains("delivery_opt") && check_admin("delivery_opt", &mut outcomes, &mut log) {
-        match write_hklm_u32(
+        match write_reg_u32(
+            HKEY_LOCAL_MACHINE,
             r"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization",
             "DODownloadMode",
             0,
@@ -953,6 +1155,92 @@ where
                     message: e.to_string(),
                 });
             }
+        }
+    }
+
+    if targets.contains("win_location") && check_admin("win_location", &mut outcomes, &mut log) {
+        let r1 = write_reg_u32(
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors",
+            "DisableLocation",
+            1,
+        );
+        let r2 = write_reg_string(
+            HKEY_CURRENT_USER,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+            "Value",
+            "Deny",
+        );
+        match (r1, r2) {
+            (Ok(()), Ok(())) => {
+                log("[OK] win_location: 已禁用 Windows 位置服务与用户定位权限");
+                outcomes.push(FixOutcome {
+                    id: "win_location".into(),
+                    ok: true,
+                    message: "已禁用位置服务 (DisableLocation=1, ConsentStore=Deny)".into(),
+                });
+            }
+            (e1, e2) => {
+                let msg = format!("{e1:?} / {e2:?}");
+                log(&format!("[FAIL] win_location: {msg}"));
+                outcomes.push(FixOutcome {
+                    id: "win_location".into(),
+                    ok: false,
+                    message: msg,
+                });
+            }
+        }
+    }
+
+    if targets.contains("wininet_wpad") {
+        match write_reg_u32(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            "AutoDetect",
+            0,
+        ) {
+            Ok(()) => {
+                log("[OK] wininet_wpad: 已禁用 WinINET WPAD 自动代理检测");
+                outcomes.push(FixOutcome {
+                    id: "wininet_wpad".into(),
+                    ok: true,
+                    message: "已写入 AutoDetect=0".into(),
+                });
+            }
+            Err(e) => {
+                log(&format!("[FAIL] wininet_wpad: {e}"));
+                outcomes.push(FixOutcome {
+                    id: "wininet_wpad".into(),
+                    ok: false,
+                    message: e.to_string(),
+                });
+            }
+        }
+    }
+
+    if targets.contains("claude_telemetry_env") {
+        let mut errs = Vec::new();
+        for (k, v) in CLAUDE_TELEMETRY_ENV_VARS {
+            if let Err(e) = write_reg_string(HKEY_CURRENT_USER, "Environment", k, v) {
+                errs.push(format!("{k}: {e}"));
+            }
+        }
+        if errs.is_empty() {
+            broadcast_env_change();
+            log("[OK] claude_telemetry_env: 已写入 3 项 Claude Code 官方关闭遥测环境变量");
+            outcomes.push(FixOutcome {
+                id: "claude_telemetry_env".into(),
+                ok: true,
+                message: "已写入 3 项用户环境变量并通知系统（新开终端即生效）".into(),
+            });
+        } else {
+            let msg = errs.join("; ");
+            log(&format!("[FAIL] claude_telemetry_env: {msg}"));
+            outcomes.push(FixOutcome {
+                id: "claude_telemetry_env".into(),
+                ok: false,
+                message: msg,
+            });
         }
     }
 
@@ -1032,34 +1320,246 @@ where
         });
     }
 
-    delete_hklm_value(
+    delete_reg_value(
+        HKEY_LOCAL_MACHINE,
         r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
         "DisableSmartNameResolution",
     );
-    delete_hklm_value(
+    delete_reg_value(
+        HKEY_LOCAL_MACHINE,
         r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient",
         "EnableMulticast",
     );
-    delete_hklm_value(
+    delete_reg_value(
+        HKEY_LOCAL_MACHINE,
         r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters",
         "EnableMDNS",
     );
-    delete_hklm_value(
+    delete_reg_value(
+        HKEY_LOCAL_MACHINE,
         r"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization",
         "DODownloadMode",
     );
-    for (_, subkey) in BROWSER_POLICIES {
-        delete_hklm_value(subkey, "WebRtcIPHandling");
-        delete_hklm_value(subkey, "QuicAllowed");
-        delete_hklm_value(subkey, "DnsOverHttpsMode");
+    delete_reg_value(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Policies\Microsoft\Windows\LocationAndSensors",
+        "DisableLocation",
+    );
+    let _ = write_reg_string(
+        HKEY_CURRENT_USER,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location",
+        "Value",
+        "Allow",
+    );
+    delete_reg_value(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        "AutoDetect",
+    );
+    for (k, _) in CLAUDE_TELEMETRY_ENV_VARS {
+        delete_reg_value(HKEY_CURRENT_USER, "Environment", k);
     }
-    log("[OK] 已清理 DNS / mDNS / 浏览器 / 传递优化策略键（.wslconfig 保留未删）");
+    broadcast_env_change();
+
+    for (_, subkey) in BROWSER_POLICIES {
+        delete_reg_value(HKEY_LOCAL_MACHINE, subkey, "WebRtcIPHandling");
+        delete_reg_value(HKEY_LOCAL_MACHINE, subkey, "QuicAllowed");
+        delete_reg_value(HKEY_LOCAL_MACHINE, subkey, "DnsOverHttpsMode");
+    }
+    log("[OK] 已恢复 DNS / mDNS / 浏览器 / 位置服务 / WPAD / 传递优化 / 遥测环境变量默认设置（.wslconfig 保留未删）");
     outcomes.push(FixOutcome {
         id: "registry_policies".into(),
         ok: true,
-        message: "已清理加固策略注册表项".into(),
+        message: "已清理加固策略注册表项与环境变量".into(),
     });
     outcomes
+}
+
+// ---------------- Live Online Exit & Consistency Check ----------------
+
+pub fn is_datacenter_org(org: &str) -> bool {
+    let low = org.to_lowercase();
+    DATACENTER_KEYWORDS.iter().any(|kw| low.contains(kw))
+}
+
+fn format_utc_offset(secs: i32) -> String {
+    let sign = if secs >= 0 { '+' } else { '-' };
+    let abs = secs.abs();
+    let h = abs / 3600;
+    let m = (abs % 3600) / 60;
+    format!("UTC{sign}{h:02}:{m:02}")
+}
+
+fn get_local_timezone_id() -> String {
+    let (rc, out, _) = run_powershell("(Get-TimeZone).Id");
+    if rc == 0 && !out.is_empty() {
+        out
+    } else {
+        "Unknown".to_string()
+    }
+}
+
+pub fn parse_ipwhois_payload(raw: &str) -> Option<Value> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    if v.get("success").and_then(Value::as_bool) == Some(true) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+pub fn run_online_check<F>(mut log: F) -> OnlineCheckReport
+where
+    F: FnMut(&str),
+{
+    let checked_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let local_offset_secs = Local::now().offset().local_minus_utc();
+    let local_utc_offset = format_utc_offset(local_offset_secs);
+    let local_timezone = get_local_timezone_id();
+
+    let mut rep = OnlineCheckReport {
+        checked_at,
+        exit_ip: None,
+        exit_ip_type: None,
+        ipv4_exit: None,
+        local_ipv6_egress: None,
+        country: None,
+        country_code: None,
+        region: None,
+        city: None,
+        asn: None,
+        org: None,
+        isp: None,
+        datacenter_hint: false,
+        exit_timezone: None,
+        exit_utc_offset: None,
+        exit_offset_secs: None,
+        local_timezone,
+        local_utc_offset,
+        local_offset_secs,
+        timezone_match: None,
+        notes: Vec::new(),
+    };
+
+    log("[1/3] 正在探测主出口 IP、ASN 与地理位置 (ipwho.is)...");
+    let (rc, out, err) = run_curl(&["-4", "-sS", "--max-time", "8", "https://ipwho.is/"]);
+    if rc == 0 {
+        if let Some(v) = parse_ipwhois_payload(&out) {
+            rep.exit_ip = v.get("ip").and_then(Value::as_str).map(String::from);
+            rep.exit_ip_type = v.get("type").and_then(Value::as_str).map(String::from);
+            rep.country = v.get("country").and_then(Value::as_str).map(String::from);
+            rep.country_code = v
+                .get("country_code")
+                .and_then(Value::as_str)
+                .map(String::from);
+            rep.region = v.get("region").and_then(Value::as_str).map(String::from);
+            rep.city = v.get("city").and_then(Value::as_str).map(String::from);
+            if let Some(conn) = v.get("connection") {
+                rep.asn = conn
+                    .get("asn")
+                    .and_then(Value::as_u64)
+                    .map(|n| format!("AS{n}"));
+                rep.org = conn.get("org").and_then(Value::as_str).map(String::from);
+                rep.isp = conn.get("isp").and_then(Value::as_str).map(String::from);
+            }
+            if let Some(tz) = v.get("timezone") {
+                rep.exit_timezone = tz.get("id").and_then(Value::as_str).map(String::from);
+                rep.exit_offset_secs = tz.get("offset").and_then(Value::as_i64).map(|x| x as i32);
+                rep.exit_utc_offset = tz
+                    .get("utc")
+                    .and_then(Value::as_str)
+                    .map(|s| format!("UTC{s}"));
+            }
+        } else {
+            rep.notes
+                .push("ipwho.is 返回格式异常，尝试备选接口 ipinfo.io".into());
+        }
+    } else {
+        rep.notes
+            .push(format!("ipwho.is 请求失败 (rc={rc}): {err}"));
+    }
+
+    // Fallback to ipinfo.io if ipwho.is failed
+    if rep.exit_ip.is_none() {
+        let (rc2, out2, _) = run_curl(&["-4", "-sS", "--max-time", "8", "https://ipinfo.io/json"]);
+        if rc2 == 0 {
+            if let Ok(v) = serde_json::from_str::<Value>(&out2) {
+                rep.exit_ip = v.get("ip").and_then(Value::as_str).map(String::from);
+                rep.country_code = v.get("country").and_then(Value::as_str).map(String::from);
+                rep.region = v.get("region").and_then(Value::as_str).map(String::from);
+                rep.city = v.get("city").and_then(Value::as_str).map(String::from);
+                rep.org = v.get("org").and_then(Value::as_str).map(String::from);
+                rep.exit_timezone = v.get("timezone").and_then(Value::as_str).map(String::from);
+            }
+        }
+    }
+
+    log("[2/3] 正在探测纯 IPv4 出口 (api.ipify.org)...");
+    let (rc4, out4, _) = run_curl(&[
+        "-4",
+        "-sS",
+        "--max-time",
+        "5",
+        "https://api.ipify.org?format=json",
+    ]);
+    if rc4 == 0 {
+        if let Ok(v) = serde_json::from_str::<Value>(&out4) {
+            rep.ipv4_exit = v.get("ip").and_then(Value::as_str).map(String::from);
+        }
+    }
+
+    log("[3/3] 正在探测本机 IPv6 直连通道 (api6.ipify.org)...");
+    let (rc6, out6, _) = run_curl(&[
+        "-6",
+        "-sS",
+        "--max-time",
+        "4",
+        "https://api6.ipify.org?format=json",
+    ]);
+    if rc6 == 0 {
+        if let Ok(v) = serde_json::from_str::<Value>(&out6) {
+            rep.local_ipv6_egress = v.get("ip").and_then(Value::as_str).map(String::from);
+        }
+    }
+
+    // Analyze datacenter hint & timezone consistency
+    let org_combined = format!(
+        "{} {}",
+        rep.org.as_deref().unwrap_or(""),
+        rep.isp.as_deref().unwrap_or("")
+    );
+    rep.datacenter_hint = is_datacenter_org(&org_combined);
+    if rep.datacenter_hint {
+        rep.notes.push(
+            "出口 ASN/运营商包含云服务商/机房特征，部分高风控站点可能识别为数据中心 IP。".into(),
+        );
+    }
+
+    if let Some(exit_secs) = rep.exit_offset_secs {
+        let matched = exit_secs == rep.local_offset_secs;
+        rep.timezone_match = Some(matched);
+        if !matched {
+            rep.notes.push(format!(
+                "时区差异提示：本机为 {} ({})，出口 IP 位于 {} ({})。",
+                rep.local_utc_offset,
+                rep.local_timezone,
+                rep.exit_utc_offset.as_deref().unwrap_or("未知"),
+                rep.exit_timezone.as_deref().unwrap_or("未知")
+            ));
+        }
+    }
+
+    if let Some(v6) = &rep.local_ipv6_egress {
+        rep.notes.push(format!(
+            "注意：本机直接访问 IPv6 端点成功（返回 {v6}），请确认该 IPv6 属于代理出口而非本地宽带！"
+        ));
+    } else {
+        rep.notes
+            .push("本机无直连 IPv6 出口响应，IPv6 旁路裸连风险已排除。".into());
+    }
+
+    log("[DONE] 在线出口实测完成。");
+    rep
 }
 
 // ---------------- Claude Windows Safe Audit & Cleanup ----------------
@@ -1194,7 +1694,8 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         if let Some(p) = dst.parent() {
             fs::create_dir_all(p).map_err(|e| e.to_string())?;
         }
-        fs::copy(src, dst).map_err(|e| format!("复制失败 {} -> {}: {e}", src.display(), dst.display()))?;
+        fs::copy(src, dst)
+            .map_err(|e| format!("复制失败 {} -> {}: {e}", src.display(), dst.display()))?;
     }
     Ok(())
 }
@@ -1206,7 +1707,6 @@ fn move_path(src: &Path, dst: &Path) -> Result<(), String> {
     if fs::rename(src, dst).is_ok() {
         return Ok(());
     }
-    // Cross-volume fallback: copy + verify + remove
     let snap = collect_inventory(src)?;
     copy_recursive(src, dst)?;
     if collect_inventory(dst)? != snap {
@@ -1448,7 +1948,6 @@ where
         write_bytes_atomic(&backup_root.join("hashes.json"), &hashes_bytes)
             .map_err(|e| e.to_string())?;
 
-        // Re-check before mutating
         let procs = process_guard();
         if !procs.is_empty() {
             return Err(format!(
@@ -1536,6 +2035,7 @@ where
 
 pub fn export_markdown_report(
     net_results: &[CheckResult],
+    online: Option<&OnlineCheckReport>,
     claude_audit: Option<&ClaudeAuditReport>,
     out_path: &Path,
 ) -> Result<(), String> {
@@ -1544,9 +2044,10 @@ pub fn export_markdown_report(
         "# Windows 本地隐私防泄漏与 Claude 环境体检报告".to_string(),
         String::new(),
         format!("- 生成时间：`{now}`"),
+        format!("- 工具版本：`v{}`", env!("CARGO_PKG_VERSION")),
         format!("- 管理员权限：`{}`", if is_admin() { "是" } else { "否" }),
         String::new(),
-        "## 一、网络与浏览器防泄漏检查".to_string(),
+        "## 一、本地网络与隐私防泄漏检查".to_string(),
         String::new(),
         "| 状态 | 类别 | 检查项 | 详情 |".to_string(),
         "| --- | --- | --- | --- |".to_string(),
@@ -1558,9 +2059,55 @@ pub fn export_markdown_report(
         ));
     }
 
+    if let Some(o) = online {
+        lines.push(String::new());
+        lines.push("## 二、在线出口与一致性实测".to_string());
+        lines.push(String::new());
+        lines.push(format!("- 检测时间：`{}`", o.checked_at));
+        lines.push(format!(
+            "- 主出口 IP：`{}` ({})",
+            o.exit_ip.as_deref().unwrap_or("获取失败"),
+            o.exit_ip_type.as_deref().unwrap_or("-")
+        ));
+        lines.push(format!(
+            "- 纯 IPv4 出口：`{}`",
+            o.ipv4_exit.as_deref().unwrap_or("-")
+        ));
+        lines.push(format!(
+            "- 本机直连 IPv6 探测：`{}`",
+            o.local_ipv6_egress
+                .as_deref()
+                .unwrap_or("无直连 IPv6（安全）")
+        ));
+        lines.push(format!(
+            "- 归属地：`{} / {} / {}`",
+            o.country.as_deref().unwrap_or("-"),
+            o.region.as_deref().unwrap_or("-"),
+            o.city.as_deref().unwrap_or("-")
+        ));
+        lines.push(format!(
+            "- ASN / 运营商：`{} {}`（机房特征：{}）",
+            o.asn.as_deref().unwrap_or("-"),
+            o.org.as_deref().unwrap_or("-"),
+            if o.datacenter_hint { "是" } else { "否" }
+        ));
+        lines.push(format!(
+            "- 时区比对：本机 `{} ({})` vs 出口 `{} ({})` -> {}",
+            o.local_utc_offset,
+            o.local_timezone,
+            o.exit_utc_offset.as_deref().unwrap_or("-"),
+            o.exit_timezone.as_deref().unwrap_or("-"),
+            match o.timezone_match {
+                Some(true) => "一致",
+                Some(false) => "不一致",
+                None => "未知",
+            }
+        ));
+    }
+
     if let Some(ca) = claude_audit {
         lines.push(String::new());
-        lines.push("## 二、Claude 本机只读审计".to_string());
+        lines.push("## 三、Claude 本机只读审计".to_string());
         lines.push(String::new());
         lines.push(format!(
             "- 运行中的 Claude 进程：`{}`",
@@ -1570,7 +2117,10 @@ pub fn export_markdown_report(
                 ca.running_processes.join(", ")
             }
         ));
-        lines.push(format!("- 待移出缓存/凭据项（{} 项）：", ca.move_candidates.len()));
+        lines.push(format!(
+            "- 待移出缓存/凭据项（{} 项）：",
+            ca.move_candidates.len()
+        ));
         if ca.move_candidates.is_empty() {
             lines.push("  - （无）".into());
         } else {
@@ -1578,7 +2128,10 @@ pub fn export_markdown_report(
                 lines.push(format!("  - `{m}`"));
             }
         }
-        lines.push(format!("- 含旧账号字段的 JSON（{} 项）：", ca.edit_candidates.len()));
+        lines.push(format!(
+            "- 含旧账号字段的 JSON（{} 项）：",
+            ca.edit_candidates.len()
+        ));
         if ca.edit_candidates.is_empty() {
             lines.push("  - （无）".into());
         } else {
@@ -1677,5 +2230,19 @@ mod tests {
         assert!(res.is_err());
         assert!(home.join(".claude").join("cache").join("a").exists());
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn test_datacenter_detection_and_ipwhois_parse() {
+        assert!(is_datacenter_org("DMIT Cloud Services"));
+        assert!(is_datacenter_org("DigitalOcean, LLC"));
+        assert!(!is_datacenter_org("Comcast Cable Communications"));
+        assert_eq!(format_utc_offset(28800), "UTC+08:00");
+        assert_eq!(format_utc_offset(-28800), "UTC-08:00");
+
+        let ok = parse_ipwhois_payload(r#"{"ip":"1.2.3.4","success":true}"#);
+        assert!(ok.is_some());
+        let bad = parse_ipwhois_payload(r#"{"success":false}"#);
+        assert!(bad.is_none());
     }
 }

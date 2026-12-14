@@ -4,13 +4,15 @@ use std::path::PathBuf;
 
 pub fn print_help() {
     println!(
-        r#"Win Privacy Guard v{} — Windows 本机防泄漏体检/加固与 Claude 安全清理工具
+        r#"Win Privacy Guard v{} — Windows 本机防泄漏体检/加固、在线出口实测与 Claude 安全清理工具
 
 用法:
   win-privacy-guard.exe                      无参数双击启动图形界面 (GUI)
-  win-privacy-guard.exe audit [--json] [--export <file.md>]
-                                             执行全量只读体检
-  win-privacy-guard.exe fix [--only <id>...] 一键加固网络与浏览器防泄漏项（需管理员）
+  win-privacy-guard.exe audit [--online] [--json] [--export <file.md>]
+                                             执行全量只读体检（加 --online 附带在线出口实测）
+  win-privacy-guard.exe online-check [--json]
+                                             执行在线出口 IP / IPv6 / ASN / 时区一致性实测
+  win-privacy-guard.exe fix [--only <id>...] 一键加固网络与隐私防泄漏项（系统级项需管理员）
   win-privacy-guard.exe rollback             恢复系统默认网络与策略设置（需管理员）
   win-privacy-guard.exe claude-audit [--scope cache] [--scope account]
                                              只读审计 Claude 本机缓存与账号字段
@@ -19,7 +21,8 @@ pub fn print_help() {
   win-privacy-guard.exe --help | --version   显示帮助或版本信息
 
 可用 fix --only 项 ID:
-  ipv6_leak, dns_smhnr, lan_llmnr_mdns, browser_policies, netbios_tcpip, delivery_opt, wsl_config"#,
+  ipv6_leak, dns_smhnr, lan_llmnr_mdns, browser_policies, netbios_tcpip,
+  delivery_opt, win_location, wininet_wpad, claude_telemetry_env, wsl_config"#,
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -41,6 +44,7 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "audit" => cmd_audit(rest),
+        "online-check" => cmd_online_check(rest),
         "fix" => cmd_fix(rest),
         "rollback" => cmd_rollback(),
         "claude-audit" => cmd_claude_audit(rest),
@@ -53,13 +57,82 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
+fn print_online_report(o: &core::OnlineCheckReport) {
+    println!("\n=== 在线出口与一致性实测 ({}) ===", o.checked_at);
+    println!(
+        "主出口 IP     : {} ({})",
+        o.exit_ip.as_deref().unwrap_or("获取失败"),
+        o.exit_ip_type.as_deref().unwrap_or("-")
+    );
+    println!("纯 IPv4 出口  : {}", o.ipv4_exit.as_deref().unwrap_or("-"));
+    println!(
+        "本机直连 IPv6 : {}",
+        o.local_ipv6_egress
+            .as_deref()
+            .unwrap_or("无直连 IPv6（安全）")
+    );
+    println!(
+        "出口归属地    : {} / {} / {}",
+        o.country.as_deref().unwrap_or("-"),
+        o.region.as_deref().unwrap_or("-"),
+        o.city.as_deref().unwrap_or("-")
+    );
+    println!(
+        "ASN / 运营商  : {} {}（机房特征: {}）",
+        o.asn.as_deref().unwrap_or("-"),
+        o.org.as_deref().unwrap_or("-"),
+        if o.datacenter_hint { "是" } else { "否" }
+    );
+    println!(
+        "时区比对      : 本机 {} ({}) vs 出口 {} ({}) -> {}",
+        o.local_utc_offset,
+        o.local_timezone,
+        o.exit_utc_offset.as_deref().unwrap_or("-"),
+        o.exit_timezone.as_deref().unwrap_or("-"),
+        match o.timezone_match {
+            Some(true) => "一致",
+            Some(false) => "不一致",
+            None => "未知",
+        }
+    );
+    for n in &o.notes {
+        println!("  * {n}");
+    }
+}
+
+fn cmd_online_check(args: &[String]) -> i32 {
+    let mut as_json = false;
+    for a in args {
+        match a.as_str() {
+            "--json" => as_json = true,
+            other => {
+                eprintln!("未知参数: {other}");
+                return 2;
+            }
+        }
+    }
+    let rep = core::run_online_check(|m| {
+        if !as_json {
+            println!("{m}");
+        }
+    });
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+    } else {
+        print_online_report(&rep);
+    }
+    0
+}
+
 fn cmd_audit(args: &[String]) -> i32 {
     let mut as_json = false;
+    let mut with_online = false;
     let mut export_path: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--json" => as_json = true,
+            "--online" => with_online = true,
             "--export" if i + 1 < args.len() => {
                 export_path = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
@@ -74,6 +147,15 @@ fn cmd_audit(args: &[String]) -> i32 {
 
     let home = core::user_home();
     let net = core::audit_network_and_privacy(&home);
+    let online = if with_online {
+        Some(core::run_online_check(|m| {
+            if !as_json {
+                println!("{m}");
+            }
+        }))
+    } else {
+        None
+    };
     let scopes = vec!["cache".to_string(), "account".to_string()];
     let claude = match core::audit_claude(&home, &scopes) {
         Ok(c) => c,
@@ -85,13 +167,15 @@ fn cmd_audit(args: &[String]) -> i32 {
 
     if as_json {
         let payload = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
             "is_admin": core::is_admin(),
             "network": net,
+            "online": online,
             "claude": claude,
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
-        println!("=== 一、Windows 网络与浏览器防泄漏体检 ===");
+        println!("=== 一、Windows 本地网络与隐私防泄漏体检 ===");
         println!("管理员权限: {}", if core::is_admin() { "是" } else { "否" });
         for r in &net {
             println!("[{:<4}] ({}) {}", r.status, r.category, r.title);
@@ -100,7 +184,10 @@ fn cmd_audit(args: &[String]) -> i32 {
                 println!("       建议: {}", r.recommendation);
             }
         }
-        println!("\n=== 二、Claude 本机只读审计 (cache + account) ===");
+        if let Some(ref o) = online {
+            print_online_report(o);
+        }
+        println!("\n=== Claude 本机只读审计 (cache + account) ===");
         println!(
             "运行中进程: {}",
             if claude.running_processes.is_empty() {
@@ -120,7 +207,7 @@ fn cmd_audit(args: &[String]) -> i32 {
     }
 
     if let Some(p) = export_path {
-        if let Err(e) = core::export_markdown_report(&net, Some(&claude), &p) {
+        if let Err(e) = core::export_markdown_report(&net, online.as_ref(), Some(&claude), &p) {
             eprintln!("导出报告失败: {e}");
             return 1;
         }

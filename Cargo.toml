@@ -1,6 +1,6 @@
 [package]
 name = "win-privacy-guard"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Windows 本地网络防泄漏一键体检/加固与 Claude 本机安全清理工具 (GUI + CLI)"
 license = "MIT"

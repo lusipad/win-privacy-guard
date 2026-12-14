@@ -1,5 +1,5 @@
 use crate::core::{
-    self, CheckResult, ClaudeAuditReport, ClaudeCleanupReport, FixOutcome,
+    self, CheckResult, ClaudeAuditReport, ClaudeCleanupReport, FixOutcome, OnlineCheckReport,
 };
 use chrono::Local;
 use eframe::egui;
@@ -11,6 +11,7 @@ use std::thread;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Network,
+    Online,
     Claude,
 }
 
@@ -20,6 +21,7 @@ enum WorkerEvent {
     NetworkAuditDone(Vec<CheckResult>),
     NetworkFixDone(Vec<FixOutcome>, Vec<CheckResult>),
     RollbackDone(Vec<FixOutcome>, Vec<CheckResult>),
+    OnlineCheckDone(OnlineCheckReport),
     ClaudeAuditDone(Result<ClaudeAuditReport, String>),
     ClaudeCleanDone(Result<ClaudeCleanupReport, String>, Result<ClaudeAuditReport, String>),
 }
@@ -37,6 +39,7 @@ struct PrivacyGuardGui {
     busy: bool,
     net_results: Vec<CheckResult>,
     selected_fix_ids: BTreeSet<String>,
+    online_report: Option<OnlineCheckReport>,
     claude_audit: Option<ClaudeAuditReport>,
     scope_cache: bool,
     scope_account: bool,
@@ -57,6 +60,7 @@ impl PrivacyGuardGui {
             busy: false,
             net_results: Vec::new(),
             selected_fix_ids: BTreeSet::new(),
+            online_report: None,
             claude_audit: None,
             scope_cache: true,
             scope_account: false,
@@ -90,12 +94,22 @@ impl PrivacyGuardGui {
         scopes
     }
 
+    fn requires_admin_for_ids(&self, ids: &[String]) -> bool {
+        ids.iter().any(|id| {
+            self.net_results
+                .iter()
+                .find(|r| r.id == *id)
+                .map(|r| r.requires_admin)
+                .unwrap_or(true)
+        })
+    }
+
     fn trigger_full_audit(&mut self) {
         if self.busy {
             return;
         }
         self.busy = true;
-        self.push_log("开始执行全量只读体检（网络防泄漏 + Claude 本机审计）...");
+        self.push_log("开始执行本机只读体检（本地防泄漏 + Claude 审计）...");
         let tx = self.tx.clone();
         let scopes = {
             let s = self.selected_claude_scopes();
@@ -114,12 +128,27 @@ impl PrivacyGuardGui {
             return;
         }
         self.busy = true;
-        self.push_log("开始执行网络与浏览器防泄漏体检...");
+        self.push_log("开始执行本地网络与隐私防泄漏体检...");
         let tx = self.tx.clone();
         thread::spawn(move || {
             let home = core::user_home();
             let net = core::audit_network_and_privacy(&home);
             let _ = tx.send(WorkerEvent::NetworkAuditDone(net));
+        });
+    }
+
+    fn trigger_online_check(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.push_log("开始执行在线出口 IP / IPv6 / ASN / 时区一致性实测...");
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let rep = core::run_online_check(|m| {
+                let _ = tx.send(WorkerEvent::Log(m.to_string()));
+            });
+            let _ = tx.send(WorkerEvent::OnlineCheckDone(rep));
         });
     }
 
@@ -214,12 +243,23 @@ impl PrivacyGuardGui {
                         Ok(rep) => self.claude_audit = Some(rep),
                         Err(e) => self.push_log(format!("[ERROR] Claude 审计失败: {e}")),
                     }
-                    self.push_log("全量只读体检完成。");
+                    self.push_log("本机只读体检完成。");
                 }
                 WorkerEvent::NetworkAuditDone(net) => {
                     self.busy = false;
                     self.update_net_results(net);
-                    self.push_log("网络与浏览器体检完成。");
+                    self.push_log("本地网络与隐私体检完成。");
+                }
+                WorkerEvent::OnlineCheckDone(rep) => {
+                    self.busy = false;
+                    let summary = format!(
+                        "在线实测完成：出口 {} ({} / {})",
+                        rep.exit_ip.as_deref().unwrap_or("未知"),
+                        rep.country.as_deref().unwrap_or("-"),
+                        rep.org.as_deref().unwrap_or("-")
+                    );
+                    self.online_report = Some(rep);
+                    self.toast = Some((summary, true));
                 }
                 WorkerEvent::NetworkFixDone(outcomes, net) => {
                     self.busy = false;
@@ -227,7 +267,7 @@ impl PrivacyGuardGui {
                     let ok_cnt = outcomes.iter().filter(|o| o.ok).count();
                     let fail_cnt = outcomes.len() - ok_cnt;
                     let msg = format!(
-                        "加固完成：成功 {ok_cnt} 项，失败/跳过 {fail_cnt} 项。（如更新了浏览器策略，请重启 Chrome/Edge 或重载 chrome://policy）"
+                        "加固完成：成功 {ok_cnt} 项，失败/跳过 {fail_cnt} 项。（如更新了浏览器策略或环境变量，请重启浏览器/新开终端）"
                     );
                     self.push_log(&msg);
                     self.toast = Some((msg, fail_cnt == 0));
@@ -311,6 +351,7 @@ impl PrivacyGuardGui {
         {
             match core::export_markdown_report(
                 &self.net_results,
+                self.online_report.as_ref(),
                 self.claude_audit.as_ref(),
                 &path,
             ) {
@@ -341,7 +382,7 @@ impl eframe::App for PrivacyGuardGui {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.heading("Win Privacy Guard");
+                    ui.heading(format!("Win Privacy Guard v{}", env!("CARGO_PKG_VERSION")));
                     let pass_cnt = self.net_results.iter().filter(|r| r.status == "PASS").count();
                     let warn_cnt = self.net_results.iter().filter(|r| r.status == "WARN").count();
                     let status_text = if self.busy {
@@ -350,7 +391,7 @@ impl eframe::App for PrivacyGuardGui {
                         "等待体检...".to_string()
                     } else {
                         format!(
-                            "网络防泄漏体检：通过 {pass_cnt} 项 | 存在风险 {warn_cnt} 项 | 共 {} 项",
+                            "本地防泄漏体检：通过 {pass_cnt} 项 | 存在风险 {warn_cnt} 项 | 共 {} 项",
                             self.net_results.len()
                         )
                     };
@@ -370,15 +411,16 @@ impl eframe::App for PrivacyGuardGui {
                     let (badge, color) = if self.is_admin {
                         ("权限：管理员 (可一键修复)", egui::Color32::from_rgb(16, 138, 62))
                     } else {
-                        ("权限：普通用户 (仅只读体检)", egui::Color32::from_rgb(194, 100, 12))
+                        ("权限：普通用户 (仅只读/用户项)", egui::Color32::from_rgb(194, 100, 12))
                     };
                     ui.label(egui::RichText::new(badge).strong().color(color));
                 });
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, ActiveTab::Network, "1. 网络与浏览器防泄漏体检");
-                ui.selectable_value(&mut self.tab, ActiveTab::Claude, "2. Claude 本机安全清理");
+                ui.selectable_value(&mut self.tab, ActiveTab::Network, "1. 本地网络与隐私体检");
+                ui.selectable_value(&mut self.tab, ActiveTab::Online, "2. 在线出口与一致性实测");
+                ui.selectable_value(&mut self.tab, ActiveTab::Claude, "3. Claude 本机安全清理");
             });
             ui.add_space(2.0);
         });
@@ -386,7 +428,7 @@ impl eframe::App for PrivacyGuardGui {
         // Bottom Log Panel
         egui::TopBottomPanel::bottom("logs")
             .resizable(true)
-            .default_height(140.0)
+            .default_height(135.0)
             .min_height(90.0)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -412,7 +454,8 @@ impl eframe::App for PrivacyGuardGui {
 
         // Main Center Panel
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            ActiveTab::Network => self.render_network_tab(ctx, ui),
+            ActiveTab::Network => self.render_network_tab(ui),
+            ActiveTab::Online => self.render_online_tab(ui),
             ActiveTab::Claude => self.render_claude_tab(ui),
         });
 
@@ -422,7 +465,7 @@ impl eframe::App for PrivacyGuardGui {
 }
 
 impl PrivacyGuardGui {
-    fn render_network_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+    fn render_network_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!self.busy, |ui| {
                 if ui.button("一键体检").clicked() {
@@ -437,8 +480,8 @@ impl PrivacyGuardGui {
                         .collect();
                     if ids.is_empty() {
                         self.toast = Some(("所有可自动修复项均已通过，无需修改。".into(), true));
-                    } else if !self.is_admin && ids.iter().any(|i| i != "wsl_config") {
-                        self.toast = Some(("需要管理员权限，请点击右上角「以管理员身份重启」。".into(), false));
+                    } else if !self.is_admin && self.requires_admin_for_ids(&ids) {
+                        self.toast = Some(("包含系统级策略项，请先点击右上角「以管理员身份重启」。".into(), false));
                     } else {
                         self.confirm = Some(PendingConfirm::FixNetwork(ids));
                     }
@@ -447,8 +490,8 @@ impl PrivacyGuardGui {
                     let ids: Vec<String> = self.selected_fix_ids.iter().cloned().collect();
                     if ids.is_empty() {
                         self.toast = Some(("请先勾选至少一个支持自动修复的项目。".into(), false));
-                    } else if !self.is_admin && ids.iter().any(|i| i != "wsl_config") {
-                        self.toast = Some(("需要管理员权限，请点击右上角「以管理员身份重启」。".into(), false));
+                    } else if !self.is_admin && self.requires_admin_for_ids(&ids) {
+                        self.toast = Some(("所选项包含系统级策略，请先点击右上角「以管理员身份重启」。".into(), false));
                     } else {
                         self.confirm = Some(PendingConfirm::FixNetwork(ids));
                     }
@@ -517,7 +560,157 @@ impl PrivacyGuardGui {
                     }
                 });
         });
-        let _ = ctx;
+    }
+
+    fn render_online_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!self.busy, |ui| {
+                if ui.button("立即在线实测").clicked() {
+                    self.trigger_online_check();
+                }
+            });
+            ui.label(
+                egui::RichText::new(
+                    "通过外部接口 (ipwho.is / ipify.org) 实测真实出口 IP、ASN 机房特征、本机 IPv6 直连通道与时区一致性（仅在点击时联网）。",
+                )
+                .size(12.0)
+                .color(egui::Color32::GRAY),
+            );
+        });
+        ui.separator();
+
+        if let Some(o) = &self.online_report {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::Grid::new("online_grid")
+                    .striped(true)
+                    .num_columns(3)
+                    .spacing([16.0, 10.0])
+                    .show(ui, |ui| {
+                        ui.strong("检测维度");
+                        ui.strong("实测结果");
+                        ui.strong("评估状态");
+                        ui.end_row();
+
+                        // 1. Exit IP
+                        ui.label("主出口 IP");
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} ({})",
+                                o.exit_ip.as_deref().unwrap_or("获取失败"),
+                                o.exit_ip_type.as_deref().unwrap_or("-")
+                            ))
+                            .monospace(),
+                        );
+                        ui.label(if o.exit_ip.is_some() { "已获取" } else { "失败" });
+                        ui.end_row();
+
+                        // 2. IPv4 exit
+                        ui.label("纯 IPv4 出口");
+                        ui.label(
+                            egui::RichText::new(o.ipv4_exit.as_deref().unwrap_or("-")).monospace(),
+                        );
+                        ui.label("INFO");
+                        ui.end_row();
+
+                        // 3. Local IPv6 direct probe
+                        ui.label("本机 IPv6 裸连探测");
+                        if let Some(v6) = &o.local_ipv6_egress {
+                            ui.label(egui::RichText::new(v6).monospace());
+                            ui.label(
+                                egui::RichText::new("WARN（检测到 IPv6 出口，请核对归属）")
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(200, 75, 16)),
+                            );
+                        } else {
+                            ui.label("无直连 IPv6 响应");
+                            ui.label(
+                                egui::RichText::new("PASS（无 IPv6 泄漏）")
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(16, 138, 62)),
+                            );
+                        }
+                        ui.end_row();
+
+                        // 4. Geo
+                        ui.label("出口归属地");
+                        ui.label(format!(
+                            "{} / {} / {}",
+                            o.country.as_deref().unwrap_or("-"),
+                            o.region.as_deref().unwrap_or("-"),
+                            o.city.as_deref().unwrap_or("-")
+                        ));
+                        ui.label(o.country_code.as_deref().unwrap_or("-"));
+                        ui.end_row();
+
+                        // 5. ASN & Datacenter hint
+                        ui.label("ASN / 运营商");
+                        ui.label(format!(
+                            "{} {}",
+                            o.asn.as_deref().unwrap_or("-"),
+                            o.org.as_deref().unwrap_or("-")
+                        ));
+                        if o.datacenter_hint {
+                            ui.label(
+                                egui::RichText::new("HINT（云/机房 ASN 特征）")
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(200, 75, 16)),
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new("PASS（非典型云机房关键词）")
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(16, 138, 62)),
+                            );
+                        }
+                        ui.end_row();
+
+                        // 6. Timezone consistency
+                        ui.label("系统时区 vs 出口时区");
+                        ui.label(format!(
+                            "本机 {} ({})  vs  出口 {} ({})",
+                            o.local_utc_offset,
+                            o.local_timezone,
+                            o.exit_utc_offset.as_deref().unwrap_or("-"),
+                            o.exit_timezone.as_deref().unwrap_or("-")
+                        ));
+                        match o.timezone_match {
+                            Some(true) => {
+                                ui.label(
+                                    egui::RichText::new("PASS（时区一致）")
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(16, 138, 62)),
+                                );
+                            }
+                            Some(false) => {
+                                ui.label(
+                                    egui::RichText::new("WARN（时区不一致）")
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(200, 75, 16)),
+                                );
+                            }
+                            None => {
+                                ui.label("未知");
+                            }
+                        }
+                        ui.end_row();
+                    });
+
+                ui.add_space(12.0);
+                ui.strong("实测提示：");
+                for note in &o.notes {
+                    ui.label(format!("• {note}"));
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!("上次实测时间：{}", o.checked_at))
+                        .size(11.5)
+                        .color(egui::Color32::GRAY),
+                );
+            });
+        } else {
+            ui.add_space(24.0);
+            ui.label("尚未执行在线实测。点击上方「立即在线实测」按钮即可发起检测。");
+        }
     }
 
     fn render_claude_tab(&mut self, ui: &mut egui::Ui) {
@@ -641,7 +834,7 @@ impl PrivacyGuardGui {
         };
         let (title, body) = match &action {
             PendingConfirm::FixNetwork(ids) => (
-                "确认执行网络与浏览器加固",
+                "确认执行网络与隐私加固",
                 format!(
                     "即将自动修复以下 {} 项：\n{}\n\n所有修改均可随时一键恢复。是否继续？",
                     ids.len(),
@@ -653,7 +846,7 @@ impl PrivacyGuardGui {
             ),
             PendingConfirm::RollbackNetwork => (
                 "确认恢复系统默认设置",
-                "将重新开启物理网卡 IPv6 与 NetBIOS 默认值，并清除 DNS/mDNS/Chrome/Edge/传递优化加固策略键。\n（~/.wslconfig 保留不删）\n\n是否继续？".to_string(),
+                "将重新开启物理网卡 IPv6 与 NetBIOS 默认值，并清除 DNS/mDNS/Chrome/Edge/位置服务/WPAD/传递优化/遥测环境变量等加固项。\n（~/.wslconfig 保留不删）\n\n是否继续？".to_string(),
             ),
             PendingConfirm::CleanClaude(scopes) => {
                 let extra = if scopes.iter().any(|s| s == "account") {
@@ -677,7 +870,7 @@ impl PrivacyGuardGui {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.set_min_width(420.0);
+                ui.set_min_width(430.0);
                 ui.label(body);
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -729,9 +922,12 @@ fn configure_cjk_fonts(ctx: &egui::Context) {
 pub fn run_gui() -> Result<(), String> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1060.0, 700.0])
-            .with_min_inner_size([860.0, 560.0])
-            .with_title("Win Privacy Guard — 本机防泄漏体检 & Claude 安全清理"),
+            .with_inner_size([1080.0, 720.0])
+            .with_min_inner_size([880.0, 580.0])
+            .with_title(format!(
+                "Win Privacy Guard v{} — 本机防泄漏体检 & Claude 安全清理",
+                env!("CARGO_PKG_VERSION")
+            )),
         ..Default::default()
     };
     eframe::run_native(
