@@ -1,0 +1,54 @@
+name: Build & Release (Windows)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --verbose
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Prepare release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release_dist -Force | Out-Null
+          Copy-Item target\release\win-privacy-guard.exe release_dist\win-privacy-guard-x86_64-windows.exe
+          $hash = (Get-FileHash release_dist\win-privacy-guard-x86_64-windows.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  win-privacy-guard-x86_64-windows.exe" | Out-File -Encoding ascii release_dist\SHA256SUMS.txt
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-privacy-guard-x86_64-windows
+          path: release_dist/*
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release_dist/win-privacy-guard-x86_64-windows.exe
+            release_dist/SHA256SUMS.txt
+          generate_release_notes: true
